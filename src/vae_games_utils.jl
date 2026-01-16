@@ -3,6 +3,44 @@
 Some utility functions for VAE-differentialbe game
 
 =====================================================#
+struct MyNormLayer
+    lw::Float64
+    collision_radius::Float64
+end
+
+function (my_norm_layer::MyNormLayer)(x)
+    x = tanh.(x)
+    x_length = (my_norm_layer.lw/2)*2 - (-(my_norm_layer.lw/2-my_norm_layer.collision_radius))
+    xs = x[1,:] .* (x_length/2)
+    xs = xs .+ ((my_norm_layer.lw/2)*2-x_length/2)
+    xs = reshape(xs, 1, :)
+
+    y_length = -my_norm_layer.collision_radius - (-(my_norm_layer.lw/2)*2)
+    ys = x[2,:] .* (y_length/2)
+    ys = ys .+ ((-my_norm_layer.collision_radius)-(y_length/2))
+    ys = reshape(ys, 1, :)
+    x = vcat(xs, ys)
+    x
+end
+
+struct StochasticDecoder
+    net::Any       # outputs (μ, Σ_diag) for θ
+    norm_layer::MyNormLayer
+end
+
+@functor StochasticDecoder (net,)
+
+# Deterministic call (for inference - returns distribution params)
+function (d::StochasticDecoder)(z)
+    d.net(z)  # returns (; μ, Σ_diag)
+end
+
+# Stochastic call with reparameterization
+function sample_decoder(d::StochasticDecoder, z, ϵ_θ)
+    params = d.net(z)
+    θ_raw = params.μ + params.Σ_diag .* ϵ_θ  # reparameterization trick
+    d.norm_layer(θ_raw)  # apply bounds normalization
+end
 
 struct MCP_VAE
     encoder::Any
@@ -192,18 +230,18 @@ function plot_comparison_two_distributions(dataset1, dataset2)
     fig
 end
 
-function sample_from_posterior_latent_space(model::MCP_VAE, observation; set_up = nothing, rng = nothing, num_samples = 20_000)
-    """
-    Given observed trajectories, sample extensively from the posterior latent distribution p(z | x) and map the samples to game objectives
-    """
-    if !isnothing(set_up)
-        rng = set_up.rng
-    end
-    d = model.encoder(observation)
-    ϵ = rand(rng, Distributions.Normal(), model.dims.dim_z, num_samples) # noise samples
-    z = d.μ .+ d.Σ_diag .* ϵ # latent space samples
-    θ = model.decoder(z) # inferred objectives
-    (; θ, d, z)
+function sample_from_posterior_latent_space(model::MCP_VAE, observation; rng = nothing, num_samples = 20_000)
+    d_enc = model.encoder(observation)
+    ϵ_z = rand(rng, Distributions.Normal(), model.dims.dim_z, num_samples)
+    z = d_enc.μ .+ d_enc.Σ_diag .* ϵ_z
+    
+    # NEW: Sample from decoder distribution too
+    d_dec = model.decoder(z)
+    ϵ_θ = rand(rng, Distributions.Normal(), model.dims.dim_game_objective, num_samples)
+    θ = d_dec.μ .+ d_dec.Σ_diag .* ϵ_θ
+    θ = model.decoder.norm_layer(θ)
+    
+    (; θ, d_enc, d_dec, z)
 end
 
 function reset_solver!(receding_horizon_strategy, goal)
@@ -213,15 +251,17 @@ function reset_solver!(receding_horizon_strategy, goal)
 end
 
 function sample_latent_space(vae, setup = nothing; rng = nothing, num_samples = 10000)
-    ```
-    Sample extensively from the latent space and then decode
-    ```
     if !isnothing(setup)
         rng = setup.rng
     end
-    z = rand(rng, Distributions.MultivariateNormal(zeros(vae.dims.dim_z), LinearAlgebra.I(vae.dims.dim_z)), num_samples) #|> setup.training_config.device
+    z = rand(rng, Distributions.MultivariateNormal(zeros(vae.dims.dim_z), LinearAlgebra.I(vae.dims.dim_z)), num_samples)
     z = reshape(z, vae.dims.dim_z, :)
-    μx_z = vae.decoder(z)
+    
+    # NEW: Sample from stochastic decoder
+    d_dec = vae.decoder(z)
+    ϵ_θ = rand(rng, Distributions.Normal(), vae.dims.dim_game_objective, num_samples)
+    μx_z = d_dec.μ .+ d_dec.Σ_diag .* ϵ_θ
+    vae.decoder.norm_layer(μx_z)
 end
 
 #============================ debug & evaluation ==============================#

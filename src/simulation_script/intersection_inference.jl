@@ -106,7 +106,7 @@ function run_intersection_inference(;
             else
                 predicted_opponents_strategy = deepcopy(strategy.substrategies[opponents_id])
             end
-            display(figure)
+            # display(figure)
             predicted_strategy_visualization = visualize_prediction(predicted_opponents_strategy; visualization, ego_agent_id, rng)
 
             xs_observation = solver_string == "B-PinE" ? Array{Any}[] : Array{Float64}[]
