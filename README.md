@@ -50,6 +50,17 @@ Generate a traffic dataset:
 DrivingExample.run_intersection_data_collection()
 ```
 
+For more players: 
+
+```
+DrivingExample.run_intersection_data_collection(;
+    num_player = 3,
+    lane_id_per_player = [10, 13, 1],
+    number_trials = 10000,
+    root_folder = "data/3Players"
+)
+```
+
 Run VAE training:
 
 ```

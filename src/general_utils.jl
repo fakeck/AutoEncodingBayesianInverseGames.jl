@@ -455,33 +455,66 @@ function create_dummy_strategy(game, system_state, control_dimension, horizon, p
         dummy_trajectory)
 end
 
-function construct_intersection_dataset(game, horizon, rng, num_player, ego_agent_id, collision_radius, number_trials; 
+function construct_intersection_dataset(game, horizon, rng, num_player, ego_agent_id, collision_radius, number_trials;
     max_velocity = 0.5, vertices)
-    println("Sampling initial states and goals...")
+    println("Sampling initial states and goals for $num_player players...")
     ll = game.env.roadway.opts.lane_length
     lw = game.env.roadway.opts.lane_width
     turn_radius = game.env.roadway.opts.turn_radius
-    initial_state_set = map(1:number_trials) do ii
-        mortar([
-            [lw/4, rand(rng, Distributions.Uniform(-ll/1.94, -ll/2.55)), 0.0, π/2], # ego
-            [-collision_radius, ll/2.5, 0.0, -π/2]]) # opponent
+
+    # Define initial states and goals for each player based on their lane
+    # Player 1 (ego): south lane (lane 10) - going north
+    # Player 2: north lane (lane 13) - going south (original opponent)
+    # Player 3: west lane (lane 1) - going east
+    # Player 4: east lane (lane 4) - going west
+
+    # Initial positions for each player (state: [x, y, velocity, heading])
+    function get_initial_state(player_id, rng, ll, lw, collision_radius)
+        if player_id == 1  # ego - south lane going north
+            [lw/4, rand(rng, Distributions.Uniform(-ll/1.94, -ll/2.55)), 0.0, π/2]
+        elseif player_id == 2  # north lane going south
+            [-lw/4, rand(rng, Distributions.Uniform(ll/2.55, ll/1.94)), 0.0, -π/2]
+        elseif player_id == 3  # west lane going east
+            [rand(rng, Distributions.Uniform(-ll/1.94, -ll/2.55)), -lw/4, 0.0, 0.0]
+        elseif player_id == 4  # east lane going west
+            [rand(rng, Distributions.Uniform(ll/2.55, ll/1.94)), lw/4, 0.0, π]
+        else
+            error("Unsupported player_id: $player_id. Only 1-4 players supported.")
+        end
     end
+
+    initial_state_set = map(1:number_trials) do ii
+        states = [get_initial_state(jj, rng, ll, lw, collision_radius) for jj in 1:num_player]
+        mortar(states)
+    end
+
+    # Goal distributions for opponents (players 2, 3, 4)
+    # Each opponent can go straight or turn
     normal_distribution_left_turn = MvNormal([1.5*lw/2, -0.5*lw/2], PDiagMat([((lw/2)/16)^2, ((lw/2-2*collision_radius)/6)^2]))
     normal_distribution_straight = MvNormal([-0.5*lw/2, -1.5*lw/2], PDiagMat([((lw/2-2*collision_radius)/6)^2, ((lw/2)/16)^2]))
     opponent_goal_distribution = MixtureModel(MvNormal[normal_distribution_left_turn, normal_distribution_straight])
-    opponent_goal_samples = rand(rng, opponent_goal_distribution, number_trials)
-    xs = clamp.(opponent_goal_samples[1, :], -(lw/2 - collision_radius), Inf)
-    ys = clamp.(opponent_goal_samples[2, :], -Inf, -collision_radius)
+
+    # Sample goals for all opponents
+    num_opponents = num_player - 1
+    opponent_goal_samples = [rand(rng, opponent_goal_distribution, number_trials) for _ in 1:num_opponents]
+
+    # Define goal position for each player
+    function get_goal(player_id, trial_idx, ll, lw, collision_radius, opponent_goal_samples)
+        if player_id == 1  # ego goal (known) - going north
+            [lw/4, ll/4]
+        else
+            # Opponent goals sampled from distribution
+            opp_idx = player_id - 1
+            samples = opponent_goal_samples[opp_idx]
+            x = clamp(samples[1, trial_idx], -(lw/2 - collision_radius), Inf)
+            y = clamp(samples[2, trial_idx], -Inf, -collision_radius)
+            [x, y]
+        end
+    end
 
     goal_dataset = map(1:number_trials) do ii
-        # a uniform distribution
-        # x = rand(rng, Distributions.Uniform(-(lw/2 - collision_radius), ll/4))
-        # y = rand(rng, Distributions.Uniform(-ll/4, -collision_radius))
-        
-        # sampled goals from the Gaussian mixture
-        x = xs[ii]
-        y = ys[ii]
-        mortar([[lw/4, ll/4], [x, y]])
+        goals = [get_goal(jj, ii, ll, lw, collision_radius, opponent_goal_samples) for jj in 1:num_player]
+        mortar(goals)
     end
 
     initial_state_set, goal_dataset, opponent_goal_distribution

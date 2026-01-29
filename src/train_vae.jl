@@ -6,10 +6,14 @@ Functions for training a VAE using differentiable game solver in traffic interse
 
 
 #=================== generate data by running ground truth interaction simulation =======================#
+# tmux new -s training
+# tmux attach -s training
 
-function run_intersection_data_collection(; 
-    number_trials = 700, solver = nothing, num_player = 2, ego_agent_id = 1, 
-    lane_id_per_player = [10, 13],
+
+
+function run_intersection_data_collection(;
+    number_trials = 700, solver = nothing, num_player = 4, ego_agent_id = 1,
+    lane_id_per_player = [10, 13, 1, 4],  # south, north, west, east lanes
     ll = 2.0, lw = 0.6, turn_radius = 0.3, 
     collision_radius = 0.08, max_velocity = 0.2, max_acceleration = 0.12, max_ϕ = π/4,
     collision_avoidance_coefficient = 400, hard_constraints = false, # collision avoidance inequalities
@@ -17,7 +21,7 @@ function run_intersection_data_collection(;
     vector_size = 15, # number of position points that the ego keeps as observation
     turn_length = 1, # number of steps to take along the MPGP horizon
     max_grad_steps = 10, # max online gradient steps for MLE
-    root_folder = "data/",
+    root_folder = "data/4Players",
     visual = false,
     save = true,
 )
@@ -216,10 +220,11 @@ end
 #=================================== train VAE using generated data =========================#
 
 function train_generative_model_with_driving_data(;
-    set_up = DrivingExample.construct_training_setup(; dataset_size = 700, episode_slicing_interval = 1)        
+    set_up = DrivingExample.construct_training_setup(; dataset_size = 700, episode_slicing_interval = 1),
+    stochastic_decoder = false
 )
     # training from scratch
-    vae = setup_mcp_vae(set_up)
+    vae = setup_mcp_vae(set_up; stochastic_decoder)
     # training a pretrained model
     # encoder = JLD2.load(set_up.root_folder * "encoder.jld2")["encoder"]
     # decoder = JLD2.load(set_up.root_folder * "decoder.jld2")["decoder"]
@@ -265,9 +270,13 @@ function train_mcp_vae!(vae::MCP_VAE; set_up)
             Makie.lines!(axis_train, Vector{Float32}(1:epoch), Vector{Float32}(training_loss_log))
             save(set_up.root_folder * (now() |> string) * "loss_log.png", fig, px_per_unit = 2)
             x_rec = sample_latent_space(vae, set_up)
-            gt_goals = [set_up.gt_goals[ii][Block(2)] for ii in 1:length(set_up.data.gt_goals)]
-            gt_goals = reduce(hcat, gt_goals)
-            fig = plot_comparison_two_distributions(gt_goals, x_rec)
+            # Extract all opponent goals (players 2, 3, 4, ...) for visualization
+            num_player = num_players(set_up.mcp_game.game)
+            gt_goals_all = mapreduce(hcat, 1:length(set_up.data.gt_goals)) do ii
+                # Concatenate all opponent goals into a single vector per sample
+                reduce(vcat, [set_up.gt_goals[ii][Block(jj)] for jj in 2:num_player])
+            end
+            fig = plot_comparison_two_distributions(gt_goals_all, x_rec)
             save(set_up.root_folder * (now() |> string) * "density.png", fig)
         end
     end
@@ -285,47 +294,88 @@ end
 struct MyNormLayer
     """
     MyNormLayer: scaling the VAE output to a reasonable regime
+    Handles multiple opponents' goals (each opponent has 2D goal coordinates)
     """
     lw::Float64
     collision_radius::Float64
+    num_opponents::Int
 end
 
-# normalize output of VAE
+# normalize output of VAE for multiple opponents
 function (my_norm_layer::MyNormLayer)(x)
     x = tanh.(x)
-    x_length = (my_norm_layer.lw/2)*2 - (-(my_norm_layer.lw/2-my_norm_layer.collision_radius))
-    xs = x[1,:] .* (x_length/2)
-    xs = xs .+ ((my_norm_layer.lw/2)*2-x_length/2)
-    xs = reshape(xs, 1, :)
+    lw = my_norm_layer.lw
+    collision_radius = my_norm_layer.collision_radius
+    num_opponents = my_norm_layer.num_opponents
 
-    y_length = -my_norm_layer.collision_radius - (-(my_norm_layer.lw/2)*2)
-    ys = x[2,:] .* (y_length/2)
-    ys = ys .+ ((-my_norm_layer.collision_radius)-(y_length/2))
-    ys = reshape(ys, 1, :)
-    x = vcat(xs, ys)
-    x
+    # Each opponent has 2D goal (x, y)
+    # x has shape (2 * num_opponents, batch_size)
+    results = map(1:num_opponents) do opp_idx
+        x_row = 2 * (opp_idx - 1) + 1
+        y_row = 2 * (opp_idx - 1) + 2
+
+        x_length = (lw/2)*2 - (-(lw/2-collision_radius))
+        xs = x[x_row,:] .* (x_length/2)
+        xs = xs .+ ((lw/2)*2-x_length/2)
+        xs = reshape(xs, 1, :)
+
+        y_length = -collision_radius - (-(lw/2)*2)
+        ys = x[y_row,:] .* (y_length/2)
+        ys = ys .+ ((-collision_radius)-(y_length/2))
+        ys = reshape(ys, 1, :)
+
+        vcat(xs, ys)
+    end
+    reduce(vcat, results)
 end
 
-function (model::MCP_VAE)(x, ϵ)
+function (model::MCP_VAE)(x, ϵ_encoder, ϵ_decoder = nothing; ego_agent_id = 1)
     """
     Forward pass of MCP_VAE
+    ϵ_encoder: noise for encoder reparameterization
+    ϵ_decoder: noise for decoder reparameterization (only used if stochastic_decoder=true)
     """
     num_player = num_players(model.mcp_game.game)
+    num_opponents = num_player - 1
+    goal_dim = 2  # 2D goal coordinates per opponent
     data = x.observations
-    
-    # pass through the encoder and decoder to produce game objectives
-    d = model.encoder(data)
-    z = d.μ + d.Σ_diag .* ϵ # latent space samples
 
-    # pass through the decoder + mcp solver to produce game trajectories
-    objectives = model.decoder(z)
+    # pass through the encoder to get latent distribution q(z|x)
+    d_encoder = model.encoder(data)
+    z = d_encoder.μ + d_encoder.Σ_diag .* ϵ_encoder # latent space samples
+
+    # pass through the decoder to produce game objectives
+    if model.stochastic_decoder
+        # Stochastic decoder: sample from p(theta | z)
+        d_decoder = model.decoder(z)  # returns (μ_theta, Σ_diag_theta)
+        # Use reparameterization trick for decoder
+        if isnothing(ϵ_decoder)
+            error("ϵ_decoder must be provided for stochastic decoder")
+        end
+        objectives_raw = d_decoder.μ + d_decoder.Σ_diag .* ϵ_decoder
+        objectives = model.norm_layer(objectives_raw)  # apply normalization
+    else
+        # Deterministic decoder
+        objectives = model.decoder(z)
+        d_decoder = nothing
+    end
 
     solver_statistics = []
     x̂ = Zygote.forwarddiff(objectives; chunk_threshold = length(objectives)) do objectives
         mapreduce(hcat, 1:size(objectives)[2]) do ii
             system_state = x.initial_states[ii]
+            # Map decoder output to opponent goals
+            # objectives[:,ii] has shape (num_opponents * goal_dim,) = (6,) for 3 opponents
+            opponent_idx = 0
             inferred_objectives = map(1:num_player) do jj
-                jj == 2 ? objectives[:,ii] : x.gt_goals[ii][Block(jj)]
+                if jj == ego_agent_id
+                    x.gt_goals[ii][Block(jj)]  # ego goal is known
+                else
+                    opponent_idx += 1
+                    start_idx = (opponent_idx - 1) * goal_dim + 1
+                    end_idx = opponent_idx * goal_dim
+                    objectives[start_idx:end_idx, ii]
+                end
             end |> mortar
             game_solution = MCPGameSolver.solve_mcp_game(model.mcp_game, system_state, inferred_objectives; verbose = false)
             if game_solution.status != PATHSolver.MCP_Solved
@@ -334,20 +384,19 @@ function (model::MCP_VAE)(x, ϵ)
                 push!(solver_statistics, 1)
             end
             mapreduce(vcat, 1:num_player) do player_id
-                if player_id == 1 # TODO: remove hard code
+                if player_id == ego_agent_id
                     sol = game_solution.primals[player_id][model.observation_idx.ego_idx]
                 else
                     sol = game_solution.primals[player_id][model.observation_idx.opp_idx]
                 end
-                sol  
+                sol
             end
-            # reduce(vcat, [game_solution.primals[player_id][model.observation_idx] for player_id in 1:num_player])
         end
     end
     infeasible_percentage = 1- (sum(solver_statistics))/size(objectives)[2]
     # println("infeasible_percentage: ", infeasible_percentage)
 
-    (; x̂, z, d)
+    (; x̂, z, d_encoder, d_decoder)
 end
 
 # kl divergence
@@ -358,13 +407,29 @@ end
 
 function get_ELBO_loss(model::MCP_VAE; rng, device, μ_training, σ_training)
     function loss(x)
-        ϵ = rand(rng, Distributions.Normal(), model.dims.dim_z, size(x.observations, 2)) |> device # reparametrization trick
-        x̂, _, d = model(x, ϵ) #|> device
+        batch_size = size(x.observations, 2)
+        # Encoder reparameterization noise
+        ϵ_encoder = rand(rng, Distributions.Normal(), model.dims.dim_z, batch_size) |> device
+
+        # Decoder reparameterization noise (only needed for stochastic decoder)
+        ϵ_decoder = if model.stochastic_decoder
+            rand(rng, Distributions.Normal(), model.dims.dim_game_objective, batch_size) |> device
+        else
+            nothing
+        end
+
+        x̂, _, d_encoder, d_decoder = model(x, ϵ_encoder, ϵ_decoder)
         # undo_norm_obs = x.observations .* (σ_training .+ 1e-5) .+ μ_training # undo observation normalization
         x̂ = (x̂ .- μ_training) ./ (σ_training .+ 1e-5)
-        KL_Divergence = kld_from_normal(d.μ, d.Σ_diag)
 
-        (sum((x.observations .- x̂) .^ 2) + KL_Divergence) / size(x.observations, 2)
+        # KL divergence for encoder: KL(q(z|x) || p(z)) where p(z) = N(0, I)
+        KL_encoder = kld_from_normal(d_encoder.μ, d_encoder.Σ_diag)
+
+        # For stochastic decoder, we can optionally add a regularization term on decoder variance
+        # This encourages the decoder to have reasonable uncertainty
+        # Here we use a simple approach: just use the reconstruction loss (which now includes decoder stochasticity)
+
+        (sum((x.observations .- x̂) .^ 2) + KL_encoder) / batch_size
     end
 end
 
@@ -384,22 +449,38 @@ end
 
 #============================= construct model =========================# 
 
-function setup_mcp_vae(set_up; encoder = nothing, decoder = nothing)
+function setup_mcp_vae(set_up; encoder = nothing, decoder = nothing, stochastic_decoder = false)
     lw = set_up.mcp_game.game.env.roadway.opts.lane_width #|> set_up.training_config.device
     collision_radius = set_up.mcp_game.game.env.radius #|> set_up.training_config.device
-    
+    num_player = num_players(set_up.mcp_game.game)
+    num_opponents = num_player - 1
+
     encoder = isnothing(encoder) ? Chain(
         Dense(set_up.dims.dim_x, set_up.dims.dim_hidden, relu; init = glorot_uniform(set_up.rng)),
         Dense(set_up.dims.dim_hidden, set_up.dims.dim_hidden, relu; init = glorot_uniform(set_up.rng)),
         Dense(set_up.dims.dim_hidden, 2 * set_up.dims.dim_z; init = glorot_uniform(set_up.rng)),
         mvnormal_parameters,
     ) : encoder
-    decoder = isnothing(decoder) ? Chain(
-        Dense(set_up.dims.dim_z, 5 * set_up.dims.dim_z, relu; init = glorot_uniform(set_up.rng)),
-        Dense(5 * set_up.dims.dim_z, 5 * set_up.dims.dim_z, relu; init = glorot_uniform(set_up.rng)),
-        Dense(5 * set_up.dims.dim_z, set_up.dims.dim_game_objective; init = glorot_uniform(set_up.rng)),
-        MyNormLayer(lw, collision_radius),
-    ) : decoder
+    decoder = if !isnothing(decoder)
+        decoder
+    elseif stochastic_decoder
+        # Stochastic decoder: outputs mean and variance of p(theta | z)
+        Chain(
+            Dense(set_up.dims.dim_z, 5 * set_up.dims.dim_z, relu; init = glorot_uniform(set_up.rng)),
+            Dense(5 * set_up.dims.dim_z, 5 * set_up.dims.dim_z, relu; init = glorot_uniform(set_up.rng)),
+            Dense(5 * set_up.dims.dim_z, 2 * set_up.dims.dim_game_objective; init = glorot_uniform(set_up.rng)),
+            mvnormal_parameters,  # outputs (μ_theta, Σ_diag_theta)
+        )
+    else
+        # Deterministic decoder (original)
+        Chain(
+            Dense(set_up.dims.dim_z, 5 * set_up.dims.dim_z, relu; init = glorot_uniform(set_up.rng)),
+            Dense(5 * set_up.dims.dim_z, 5 * set_up.dims.dim_z, relu; init = glorot_uniform(set_up.rng)),
+            Dense(5 * set_up.dims.dim_z, set_up.dims.dim_game_objective; init = glorot_uniform(set_up.rng)),
+            MyNormLayer(lw, collision_radius, num_opponents),
+        )
+    end
+    norm_layer = MyNormLayer(lw, collision_radius, num_opponents)
     state_dimension = state_dim(set_up.mcp_game.game.dynamics.subsystems[1])
     opp_idx = mapreduce(vcat, 1:set_up.mcp_game.horizon) do ii
         offset = (ii - 1) * state_dimension
@@ -410,8 +491,8 @@ function setup_mcp_vae(set_up; encoder = nothing, decoder = nothing)
         [offset+2]
     end
     observation_idx = (; ego_idx, opp_idx)
-    
-    MCP_VAE(encoder, decoder, set_up.mcp_game, set_up.dims, observation_idx) |> set_up.training_config.device
+
+    MCP_VAE(encoder, decoder, set_up.mcp_game, set_up.dims, observation_idx, norm_layer, stochastic_decoder) |> set_up.training_config.device
 end
 
 #============================= construct training dataset from simulated interaction and normalize the dataset ============================#
@@ -420,20 +501,20 @@ function construct_training_setup(; root_folder = "data/", dataset_size = 2000,
     num_player = 2,
     ego_agent_id = 1,
     number_trials = 1,
-    ll = 2.0, 
-    lw = 0.6, 
-    turn_radius = 0.3, 
-    collision_radius = 0.08, 
-    max_velocity = 0.2, 
-    max_acceleration = 0.12, 
-    max_ϕ = π/4, 
+    ll = 2.0,
+    lw = 0.6,
+    turn_radius = 0.3,
+    collision_radius = 0.08,
+    max_velocity = 0.2,
+    max_acceleration = 0.12,
+    max_ϕ = π/4,
     collision_avoidance_coefficient = 400,
     hard_constraints = false, # collision avoidance inequalities
-    rng = Random.MersenneTwister(1), 
+    rng = Random.MersenneTwister(1),
     horizon = 15,
     solver = nothing,
-    lane_id_per_player = [10, 13],
-    observation_dim_per_player = [1, 3],
+    lane_id_per_player = [10, 13],  # south, north lanes
+    observation_dim_per_player = [1, 3],  # ego gets 1 dim, opponent gets 3 dims
     shuffle = true,
     episode_slicing_interval = 1,
     )
@@ -466,7 +547,9 @@ function construct_training_setup(; root_folder = "data/", dataset_size = 2000,
     end
     initial_states_indices = trajectory_slices_indices .- 1
 
-    dims = (; dim_x = mcp_game.horizon * sum(observation_dim_per_player), dim_z = 16, dim_hidden = 128, dim_game_objective = 2)
+    num_opponents = num_player - 1
+    dim_game_objective = 2 * num_opponents  # 2D goal coordinates per opponent
+    dims = (; dim_x = mcp_game.horizon * sum(observation_dim_per_player), dim_z = 16, dim_hidden = 128, dim_game_objective)
     initial_states = mapreduce(vcat, 1:length(trajectories)) do ii
         trajectories[ii][initial_states_indices]
     end #|> training_config.device
