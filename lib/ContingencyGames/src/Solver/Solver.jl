@@ -36,5 +36,6 @@ using ..ContingencyGames: ContingencyGames, ContingencyGame
 using Random: Random
 
 include("mcp_solver.jl")
+include("nlp_solver.jl")
 
 end

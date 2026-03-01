@@ -53,7 +53,9 @@ include("baselines/mle.jl")
 include("vae_games_utils.jl")
 include("train_vae.jl")
 include("general_utils.jl")
+include("risk_aware_planners.jl")
 include("simulation_script/intersection_inference.jl")
+include("simulation_script/compare_planners_overlay.jl")
 
 
 end # module

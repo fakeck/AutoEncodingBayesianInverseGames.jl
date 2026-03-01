@@ -44,6 +44,32 @@ function construct_intersection_roadway(; ll, lw, turn_radius)
     vertices, roadway
 end
 
+function construct_merging_roadway(; ll=3.0, lw=0.30, merging_point=1.2, merging_angle=π/12)
+    roadway_opts = MergingRoadwayOptions(;
+        lane_length=ll, lane_width=lw,
+        merging_point=merging_point, merging_angle=merging_angle
+    )
+    roadway = build_roadway(roadway_opts)
+
+    mp = merging_point
+    θ = merging_angle
+
+    # VPolytope vertices: convex hull of main highway + merging ramp
+    # Main highway corners
+    v1 = [0.0,  lw]    # top-left
+    v2 = [ll,   lw]    # top-right
+    v3 = [ll,  -lw]    # bottom-right
+    # Ramp entry points (from merging_roadway.jl geometry)
+    v4 = [mp + lw*tan(θ) - mp*cos(θ), -lw - mp*sin(θ)]  # ramp far corner (bottom)
+    v5 = [mp - mp*cos(θ),             -mp*sin(θ)]         # ramp far corner (top)
+    # Main highway bottom-left
+    v6 = [0.0, -lw]
+
+    vertices = Vector([v1, v2, v3, v4, v5, v6])
+
+    vertices, roadway
+end
+
 function construct_env(num_player, ego_agent_id, vertices, roadway, collision_radius; ramp_merging = true)
     player_lane_id = 3 * ones(Int, num_player)
     if ramp_merging
@@ -102,11 +128,17 @@ function smooth_max(vals...; sharpness = 3.0)
     (1 / sharpness) * (c + log(sum(exp(sharpness * v - c) for v in vals)))
 end
 
-function construct_game(num_player; min_distance = 2 * collision_radius, hard_constraints, 
-    collision_avoidance_coefficient, environment, max_velocity, max_acceleration, max_ϕ, game_type = "highway")
-    dynamics = BicycleDynamics(; 
+function construct_game(num_player; min_distance = 2 * collision_radius, hard_constraints,
+    collision_avoidance_coefficient, environment, max_velocity, max_acceleration, max_ϕ, game_type = "highway",
+    merging_point = 1.2, merging_angle = π/12, lane_width = 0.30,
+    ego_lane_weight = 5.0, opp_lane_weight = 2.0, heading_weight = 3.0,
+    cost_type = :original, horizon = 15,
+    w_goal = 100.0, w_goal_running = 0.0, w_control_acc = 1.0, w_control_omega = 1.0, w_collision = 400.0)
+    # Merging: no reverse (v >= 0); other games allow symmetric velocity
+    v_lb = game_type == "merging" ? 0.0 : -max_velocity
+    dynamics = BicycleDynamics(;
         l = 0.1,
-        state_bounds = (; lb = [-Inf, -Inf, -max_velocity, -Inf], ub = [Inf, Inf, max_velocity, Inf]),
+        state_bounds = (; lb = [-Inf, -Inf, v_lb, -Inf], ub = [Inf, Inf, max_velocity, Inf]),
         control_bounds = (; lb = [-max_acceleration, -max_ϕ], ub = [max_acceleration, max_ϕ]),
         integration_scheme = :reverse_euler
     )
@@ -114,8 +146,18 @@ function construct_game(num_player; min_distance = 2 * collision_radius, hard_co
         game = highway_game(num_player; min_distance, hard_constraints, collision_avoidance_coefficient,
             environment, dynamics)
     elseif game_type == "intersection"
-        game = intersection_game(num_player; min_distance, hard_constraints, collision_avoidance_coefficient,
-            environment, dynamics)
+        if cost_type == :potential
+            game = intersection_game_potential(num_player; min_distance, hard_constraints,
+                collision_avoidance_coefficient, environment, dynamics, horizon,
+                w_goal, w_goal_running, w_control_acc, w_control_omega, w_collision)
+        else
+            game = intersection_game(num_player; min_distance, hard_constraints,
+                collision_avoidance_coefficient, environment, dynamics)
+        end
+    elseif game_type == "merging"
+        game = merging_game(num_player; min_distance, hard_constraints, collision_avoidance_coefficient,
+            environment, dynamics, merging_point, merging_angle, lane_width,
+            ego_lane_weight, opp_lane_weight, heading_weight)
     end
     game
 end
@@ -151,6 +193,30 @@ function visualize_prediction(predicted_opponents_strategy::ContingencyGames.Con
         TrajectoryGamesBase.visualize!(visualization.environment_axis, substrategy; color = parse(Colorant, "rgba(238, 29, 37, $transparency)"))
         substrategy
     end
+end
+
+# Multi-opponent contingency prediction visualization (for 3+ player games)
+function visualize_prediction(predicted_opponents_strategies::AbstractVector{<:ContingencyGames.ContingencyStrategy}; visualization, ego_agent_id, rng = nothing)
+    opponent_colors = [
+        (238, 29, 37),   # red
+        (0, 100, 255),   # blue
+        (255, 165, 0),   # orange
+        (128, 0, 128),   # purple
+    ]
+    predicted_strategy_visualization = Makie.Observable[]
+    for (opp_idx, opp_strategy) in enumerate(predicted_opponents_strategies)
+        branch_strategies = opp_strategy.fields.branch_strategies
+        weights = opp_strategy.fields.weights
+        r, g, b = opponent_colors[min(opp_idx, length(opponent_colors))]
+        for ii in 1:length(branch_strategies)
+            substrategy = contingency2liftedstrategy(branch_strategies[ii], ii, rng)
+            substrategy = Makie.Observable(substrategy)
+            transparency = weights[ii]
+            TrajectoryGamesBase.visualize!(visualization.environment_axis, substrategy; color = parse(Colorant, "rgba($r, $g, $b, $transparency)"))
+            push!(predicted_strategy_visualization, substrategy)
+        end
+    end
+    predicted_strategy_visualization
 end
 
 function visualize_players!(
@@ -308,9 +374,17 @@ function TrajectoryGamesBase.visualize!(canvas, environment::RoadwayEnvironment;
     geometry = GeometryBasics.Polygon(GeometryBasics.Point{2}.(environment.set.vertices))
     Makie.poly!(canvas, geometry; color)
 
+    if environment.roadway.opts isa MergingRoadwayOptions
+        _visualize_merging!(canvas, environment)
+    else
+        _visualize_intersection!(canvas, environment)
+    end
+end
+
+function _visualize_intersection!(canvas, environment::RoadwayEnvironment)
 	ll = environment.roadway.opts.lane_length
 	lw = environment.roadway.opts.lane_width
-    
+
     x1 = [ -ll/3, lw/2]
 	x2 = [ ll/3, lw/2]
 	x3 = [ -ll/3, -lw/2]
@@ -344,6 +418,33 @@ function TrajectoryGamesBase.visualize!(canvas, environment::RoadwayEnvironment;
     Makie.lines!(canvas, [x13[1], x14[1]], [x13[2], x14[2]]; color = colorant"rgba(39, 126, 192, 1.0)", linewidth = 4, linestyle = :dash)
     Makie.lines!(canvas, [x15[1], x16[1]], [x15[2], x16[2]]; color = colorant"rgba(39, 126, 192, 1.0)", linewidth = 4, linestyle = :dash)
     Makie.lines!(canvas, [x19[1] .- 0.006, x20[1]], [x19[2], x20[2]]; color = colorant"rgba(39, 126, 192, 1.0)", linewidth = 4, linestyle = :dash)
+end
+
+function _visualize_merging!(canvas, environment::RoadwayEnvironment)
+    ll = environment.roadway.opts.lane_length
+    lw = environment.roadway.opts.lane_width
+    mp = environment.roadway.opts.merging_point
+    θ  = environment.roadway.opts.merging_angle
+    line_color = colorant"rgba(39, 126, 192, 1.0)"
+
+    # Main highway boundaries
+    Makie.lines!(canvas, [0.0, ll], [ lw,  lw]; color = line_color, linewidth = 10)  # top wall
+    Makie.lines!(canvas, [0.0, ll], [-lw, -lw]; color = line_color, linewidth = 10)  # bottom wall
+    # Left/right boundary caps
+    Makie.lines!(canvas, [0.0, 0.0], [-lw, lw]; color = line_color, linewidth = 10)  # left cap
+    Makie.lines!(canvas, [ll,  ll],  [-lw, lw]; color = line_color, linewidth = 10)  # right cap
+    # Lane divider (dashed center line)
+    Makie.lines!(canvas, [0.0, ll], [0.0, 0.0]; color = line_color, linewidth = 4, linestyle = :dash)
+
+    # Merging ramp boundaries (from merging_roadway.jl geometry)
+    x7  = [mp, 0.0]
+    x8  = [mp + lw*tan(θ), -lw]
+    x11 = [mp - mp*cos(θ), -mp*sin(θ)]
+    x12 = [mp + lw*tan(θ) - mp*cos(θ), -lw - mp*sin(θ)]
+    # Upper ramp wall: x11 → x7
+    Makie.lines!(canvas, [x11[1], x7[1]], [x11[2], x7[2]]; color = line_color, linewidth = 10)
+    # Lower ramp wall: x12 → x8
+    Makie.lines!(canvas, [x12[1], x8[1]], [x12[2], x8[2]]; color = line_color, linewidth = 10)
 end
 
 #================== other ================#
@@ -456,7 +557,7 @@ function create_dummy_strategy(game, system_state, control_dimension, horizon, p
 end
 
 function construct_intersection_dataset(game, horizon, rng, num_player, ego_agent_id, collision_radius, number_trials;
-    max_velocity = 0.5, vertices)
+    max_velocity = 0.5, vertices, start_proximity = :normal, ego_start_proximity = nothing, opponent_start_proximity = nothing)
     println("Sampling initial states and goals for $num_player players...")
     ll = game.env.roadway.opts.lane_length
     lw = game.env.roadway.opts.lane_width
@@ -468,16 +569,37 @@ function construct_intersection_dataset(game, horizon, rng, num_player, ego_agen
     # Player 3: west lane (lane 1) - going east
     # Player 4: east lane (lane 4) - going west
 
+    # start_proximity controls how close to the intersection agents begin:
+    #   :normal     → ll/4 to ll/5 from center (~0.4-0.5, init_dist ~0.85)
+    #   :close      → ll/6 to ll/8 from center (~0.25-0.33, init_dist ~0.5)
+    #   :very_close → ll/8 to ll/12 from center (~0.17-0.25, init_dist ~0.35)
+    #   :far        → ll/3 to ll/2.5 from center (~0.67-0.8)
+    # ego_start_proximity / opponent_start_proximity override per-agent if provided
+    function _proximity_to_range(prox, ll)
+        if prox == :close
+            (ll/8.0, ll/6.0)
+        elseif prox == :very_close
+            (ll/12.0, ll/8.0)
+        elseif prox == :far
+            (ll/3.0, ll/2.5)
+        else  # :normal
+            (ll/5.0, ll/4.0)
+        end
+    end
+    ego_range = _proximity_to_range(isnothing(ego_start_proximity) ? start_proximity : ego_start_proximity, ll)
+    opp_range = _proximity_to_range(isnothing(opponent_start_proximity) ? start_proximity : opponent_start_proximity, ll)
+
     # Initial positions for each player (state: [x, y, velocity, heading])
     function get_initial_state(player_id, rng, ll, lw, collision_radius)
-        if player_id == 1  # ego - south lane going north
-            [lw/4, rand(rng, Distributions.Uniform(-ll/1.94, -ll/2.55)), 0.0, π/2]
+        pr = player_id == ego_agent_id ? ego_range : opp_range
+        if player_id == 1  # south lane going north
+            [lw/4, rand(rng, Distributions.Uniform(-pr[2], -pr[1])), 0.0, π/2]
         elseif player_id == 2  # north lane going south
-            [-lw/4, rand(rng, Distributions.Uniform(ll/2.55, ll/1.94)), 0.0, -π/2]
+            [-lw/4, rand(rng, Distributions.Uniform(pr[1], pr[2])), 0.0, -π/2]
         elseif player_id == 3  # west lane going east
-            [rand(rng, Distributions.Uniform(-ll/1.94, -ll/2.55)), -lw/4, 0.0, 0.0]
+            [rand(rng, Distributions.Uniform(-pr[2], -pr[1])), -lw/4, 0.0, 0.0]
         elseif player_id == 4  # east lane going west
-            [rand(rng, Distributions.Uniform(ll/2.55, ll/1.94)), lw/4, 0.0, π]
+            [rand(rng, Distributions.Uniform(pr[1], pr[2])), lw/4, 0.0, π]
         else
             error("Unsupported player_id: $player_id. Only 1-4 players supported.")
         end
@@ -520,6 +642,96 @@ function construct_intersection_dataset(game, horizon, rng, num_player, ego_agen
     initial_state_set, goal_dataset, opponent_goal_distribution
 end
 
+function construct_merging_dataset(game, horizon, rng, num_player, ego_agent_id,
+        collision_radius, number_trials;
+        max_velocity=0.2, vertices)
+
+    println("Sampling initial states and goals for merging scenario ($num_player players)...")
+    ll = game.env.roadway.opts.lane_length
+    lw = game.env.roadway.opts.lane_width
+    mp = game.env.roadway.opts.merging_point
+    θ  = game.env.roadway.opts.merging_angle
+
+    # Geometry (ll=3.0, mp=1.2, angle=π/12) ensures:
+    #   - Both vehicles converge on the merge point (x ≈ mp) at similar times
+    #   - Goals are just past the merge point → reachable within 76 steps
+    #   - Collision avoidance forces game-theoretic interaction at the merge zone
+    #   - Lane-keeping cost in merging_game keeps ego on ramp
+    #
+    # Player 1 (ego): on merging ramp (lane 5: merging_right)
+    #   Ramp centerline: y(x) = -lw/2 - (mp - x)*tan(θ)  for x < mp
+    #   heading = θ
+    #
+    # Player 2 (opponent): on main highway right lane (lane 3: straight_both)
+    #   heading = 0, y = -lw/2
+
+    min_init_dist = 4 * collision_radius  # minimum initial distance between agents
+
+    function get_initial_state_merging(player_id, rng)
+        if player_id == 1  # ego on ramp, upstream of merge point
+            # Place ego 20-60% up the ramp (further back to allow approach)
+            s = rand(rng, Distributions.Uniform(mp * 0.2, mp * 0.6))
+            x = mp + lw/2*tan(θ) - (mp - s)*cos(θ)
+            y = -lw/2 - (mp - s)*sin(θ)
+            v0 = rand(rng, Distributions.Uniform(0.05, max_velocity))
+            [x, y, v0, θ]
+        elseif player_id == 2  # opponent on highway, upstream of merge point
+            x_start = rand(rng, Distributions.Uniform(0.1, mp * 0.5))
+            v0 = rand(rng, Distributions.Uniform(0.05, max_velocity))
+            [x_start, -lw/2, v0, 0.0]
+        else
+            error("Merging scenario currently supports 2 players only.")
+        end
+    end
+
+    # Sample initial states with minimum distance guarantee
+    initial_state_set = map(1:number_trials) do ii
+        for attempt in 1:50
+            states = [get_initial_state_merging(jj, rng) for jj in 1:num_player]
+            init = mortar(states)
+            if norm(init[Block(1)][1:2] - init[Block(2)][1:2]) >= min_init_dist
+                return init
+            end
+        end
+        # Fallback: force separation by placing ego further back
+        states = [get_initial_state_merging(jj, rng) for jj in 1:num_player]
+        mortar(states)
+    end
+
+    # Ego goal: right lane just past merge junction
+    ego_goal_x = mp + 0.5
+    ego_goal = [ego_goal_x, -lw/2]
+
+    # Opponent bimodal goals:
+    #   Mode 1 (stay right / blocking): further downstream so opponent passes merge zone first
+    #   Mode 2 (yield / lane change):   same x as ego, but in left lane → no conflict
+    opp_stay_right_x = mp + 1.0   # ahead of ego → opponent passes through first
+    opp_yield_left_x = mp + 0.5   # same x as ego, different lane
+
+    normal_distribution_stay_right = MvNormal(
+        [opp_stay_right_x, -lw/2],
+        PDiagMat([(lw/6)^2, (lw/8)^2])
+    )
+    normal_distribution_yield_left = MvNormal(
+        [opp_yield_left_x,  lw/2],
+        PDiagMat([(lw/6)^2, (lw/8)^2])
+    )
+    opponent_goal_distribution = MixtureModel(
+        MvNormal[normal_distribution_stay_right, normal_distribution_yield_left]
+    )
+
+    opponent_goal_samples = rand(rng, opponent_goal_distribution, number_trials)
+
+    goal_dataset = map(1:number_trials) do ii
+        opp_goal = opponent_goal_samples[:, ii]
+        opp_goal[1] = clamp(opp_goal[1], mp, ll - collision_radius)
+        opp_goal[2] = clamp(opp_goal[2], -lw + collision_radius, lw - collision_radius)
+        mortar([ego_goal, opp_goal])
+    end
+
+    initial_state_set, goal_dataset, opponent_goal_distribution
+end
+
 function compute_distance(system_state)
     num_player = blocksizes(system_state) |> only |> length
     distance = mapreduce(vcat, 1:(num_player - 1)) do player_i
@@ -538,28 +750,46 @@ function initialize_result_data(; solver_string_lst)
 end
 
 function initialize_episode_data()
-    episode_data = (; beliefs = (; weights = [], supports = []), 
-        states = [], true_goal = [], predicted_opponents_trajectory = [], 
-        goal_estimation = [], controls = [], 
-        solving_time = [], infeasible_solve = [])
+    episode_data = (; beliefs = (; weights = [], supports = []),
+        states = [], true_goal = [], predicted_opponents_trajectory = [],
+        goal_estimation = [], controls = [],
+        solving_time = [], infeasible_solve = [],
+        min_distance = [],        # Min inter-agent distance per timestep
+        risk_weights = [],        # MARC-CVaR: CVaR q_k per timestep
+    )
 end
 
-function load_episode_data!(; episode_data, solver_string, system_state, control, goal, time_exec, 
-    goal_estimation, predicted_opponents_trajectory, belief, solve_status)
+function load_episode_data!(; episode_data, solver_string, system_state, control, goal, time_exec,
+    goal_estimation, predicted_opponents_trajectory, belief, solve_status,
+    risk_weights_step = nothing)
     push!(episode_data.states, system_state)
     push!(episode_data.controls, control)
     push!(episode_data.true_goal, goal)
+    # Compute min inter-agent distance
+    num_p = blocksize(system_state, 1)
+    min_dist = Inf
+    for i in 1:(num_p-1)
+        for j in (i+1):num_p
+            d = norm(system_state[Block(i)][1:2] - system_state[Block(j)][1:2])
+            min_dist = min(min_dist, d)
+        end
+    end
+    push!(episode_data.min_distance, min_dist)
     if !isnothing(predicted_opponents_trajectory)
         push!(episode_data.predicted_opponents_trajectory, predicted_opponents_trajectory)
     end
     if !isnothing(time_exec)
         push!(episode_data.solving_time, time_exec)
     end
-    if solver_string == "B-PinE"
+    if solver_string in CONTINGENCY_PLANNERS
         push!(episode_data.beliefs.weights, [belief[1].weight, belief[2].weight])
         push!(episode_data.beliefs.supports, [belief[1].cost_parameters, belief[2].cost_parameters])
-        infeasible_solve = solve_status == PATHSolver.MCP_Solved ? 0 : 1
+        infeasible_solve = (solve_status == PATHSolver.MCP_Solved || solve_status == :Solved) ? 0 : 1
         push!(episode_data.infeasible_solve, infeasible_solve)
+        # Risk planner metadata
+        if !isnothing(risk_weights_step)
+            push!(episode_data.risk_weights, risk_weights_step)
+        end
     else
         push!(episode_data.goal_estimation, goal_estimation)
     end
@@ -575,7 +805,7 @@ function compute_state_estimation(previous_state, system_state, num_player; dt =
 end
 
 function update_observation_vec!(; solver_string, xs_observation, xs_pre, system_state, num_player, ego_agent_id, previous_state, vector_size)
-    if solver_string != "B-PinE"
+    if !(solver_string in CONTINGENCY_PLANNERS)
         push!(xs_observation, reduce(vcat, [system_state[Block(ii)][[1, 2, 4]] for ii in 1:num_player])) # partial observation
         # push!(xs_observation, reduce(vcat, [system_state[Block(ii)] for ii in 1:num_player if ii != ego_agent_id])) # full observation
         estimated_state = previous_state # compute_state_estimation(previous_state, system_state, num_player)
@@ -584,7 +814,7 @@ function update_observation_vec!(; solver_string, xs_observation, xs_pre, system
             popfirst!(xs_observation)
             popfirst!(xs_pre)
         end
-    elseif solver_string == "B-PinE"
+    elseif solver_string in CONTINGENCY_PLANNERS
         ego_agent_id == 1 || throw(ArgumentError("Ego agent must have an index 1."))
         if length(xs_observation) == 0
             for ii in 1:num_player

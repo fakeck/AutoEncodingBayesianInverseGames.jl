@@ -217,6 +217,131 @@ function run_intersection_data_collection(;
     @label end_of_experiment
 end
 
+
+#=================== generate data by running ground truth merging simulation =======================#
+
+function run_merging_data_collection(;
+    number_trials = 700, solver = nothing, num_player = 2, ego_agent_id = 1,
+    lane_id_per_player = [5, 3],  # ego: merging_right, opponent: straight_both
+    ll = 3.0, lw = 0.30, merging_point = 1.2, merging_angle = π/12,
+    ego_lane_weight = 5.0, opp_lane_weight = 2.0, heading_weight = 3.0,
+    collision_radius = 0.08, max_velocity = 0.4, max_acceleration = 0.2, max_ϕ = π/4,
+    collision_avoidance_coefficient = 400, hard_constraints = false,
+    rng = Random.MersenneTwister(1), horizon = 15, n_sim_steps = 120,
+    vector_size = 15,
+    turn_length = 1,
+    root_folder = "data/merging_2Players/",
+    visual = false,
+    save = true,
+)
+
+    #=================================#
+    # Construction of game objects
+    #=================================#
+    opponents_id = deleteat!(Vector(1:num_player), ego_agent_id)
+    vertices, roadway = construct_merging_roadway(; ll, lw, merging_point, merging_angle)
+    environment = RoadwayEnvironment(vertices, roadway, lane_id_per_player, collision_radius)
+    game = construct_game(num_player; min_distance = 2 * collision_radius, hard_constraints,
+        collision_avoidance_coefficient, environment, max_velocity, max_acceleration, max_ϕ,
+        game_type = "merging", merging_point, merging_angle, lane_width = lw,
+        ego_lane_weight, opp_lane_weight, heading_weight)
+    initial_state_set, goal_dataset, _ = construct_merging_dataset(game, horizon,
+        rng, num_player, ego_agent_id, collision_radius, number_trials; max_velocity, vertices)
+    if save
+        mkpath(root_folder)
+        jldsave(root_folder * "goal_dataset.jld2"; goal_dataset)
+    end
+    initial_state = initial_state_set[1]
+    system_state = initial_state
+
+    state_dimension = state_dim(game.dynamics.subsystems[1])
+    control_dimension = control_dim(game.dynamics.subsystems[1])
+    solver = @something(solver, MCPCoupledOptimizationSolver(game, horizon, blocksizes(goal_dataset[1], 1)))
+    mcp_game = solver.mcp_game
+
+    receding_horizon_strategy_ego =
+        WarmStartRecedingHorizonStrategy(; solver, game, turn_length, context_state = nothing)
+    dummy_substrategy, _ = create_dummy_strategy(game, system_state,
+        control_dim(game.dynamics.subsystems[ego_agent_id]), horizon, ego_agent_id, rng)
+    merging_dataset = []
+
+    #==========================#
+    # Begin of experiment loop
+    #==========================#
+    solver_string_lst = ["ground_truth"]
+    for solver_string in solver_string_lst
+        for trial in 1:length(goal_dataset)
+            println("#########################\n Merging Trial: ", trial, "/", length(goal_dataset), "\n#########################")
+
+            episode_data = []
+            initial_state = initial_state_set[trial]
+            system_state = initial_state
+            goal = goal_dataset[trial]
+
+            # strategy of the opponent
+            receding_horizon_strategy =
+                WarmStartRecedingHorizonStrategy(; solver, game, turn_length, context_state = goal)
+
+            # initial solve
+            strategy = MCPGameSolver.solve_trajectory_game!(receding_horizon_strategy.solver, game, system_state,
+                receding_horizon_strategy; receding_horizon_strategy.solve_kwargs...)
+            strategy.substrategies[ego_agent_id] = dummy_substrategy
+
+            if visual
+                predicted_opponents_strategy = deepcopy(strategy.substrategies[opponents_id])
+                figure = Makie.Figure(resolution = (1200, 600))
+                visualization = visualize!(figure, game, system_state, strategy; targets = goal,
+                    obstacle_radius = collision_radius, ego_agent_id, opponents_id)
+                display(figure)
+            end
+
+            xs_observation = Array{Float64}[]
+            xs_pre = BlockArrays.BlockVector{Float64}[]
+            erase_last_solution!(receding_horizon_strategy)
+
+            # Start of the simulation loop
+            for t in 1:n_sim_steps
+                push!(episode_data, system_state)
+
+                # opponents' solve (ground truth)
+                strategy = solve_game_with_resolve!(receding_horizon_strategy, game, system_state)
+
+                # ground truth: ego also uses game-theoretic solution
+                # (no inference needed for data collection)
+
+                # update state
+                pointmasses_trajectory, control_sequence, _ =
+                    rollout(game.dynamics, strategy, system_state, horizon)
+                system_state = pointmasses_trajectory[turn_length + 1]
+                previous_state = pointmasses_trajectory[turn_length]
+
+                # compute information vector (same format as intersection)
+                push!(xs_observation, reduce(vcat, [system_state[Block(ii)][[1, 2, 4]] for ii in 1:num_player if ii != ego_agent_id]))
+                estimated_state = previous_state
+                push!(xs_pre, estimated_state)
+                if length(xs_observation) > vector_size
+                    popfirst!(xs_observation)
+                    popfirst!(xs_pre)
+                end
+
+                if visual
+                    visualization.strategy[] = strategy
+                    for (x, _) in zip(pointmasses_trajectory, 1)
+                        visualization.pointmasses[] = x
+                    end
+                    sleep(0.015)
+                end
+            end
+            push!(merging_dataset, episode_data)
+        end
+    end
+    if save
+        # Save with key "intersection_dataset" for downstream compatibility
+        jldsave(root_folder * "intersection_dataset.jld2"; intersection_dataset = merging_dataset)
+    end
+    @label end_of_experiment
+end
+
 #=================================== train VAE using generated data =========================#
 
 function train_generative_model_with_driving_data(;

@@ -16,10 +16,25 @@ end
 
 @functor MCP_VAE (encoder, decoder)
 
-function load_vae(; root_folder, dataset_size, episode_slicing_interval, stochastic_decoder = false)
+function load_vae(; root_folder, dataset_size, episode_slicing_interval, stochastic_decoder = false,
+        num_player = 2, lane_id_per_player = nothing)
     encoder = JLD2.load(root_folder * "encoder.jld2")["encoder"]
     decoder_loaded = JLD2.load(root_folder * "decoder.jld2")["decoder"]
-    set_up = construct_training_setup(; dataset_size, episode_slicing_interval)
+    # Determine lane IDs based on num_player if not provided
+    if isnothing(lane_id_per_player)
+        lane_id_per_player = if num_player == 2
+            [10, 13]
+        elseif num_player == 3
+            [10, 13, 1]
+        elseif num_player == 4
+            [10, 13, 1, 4]
+        else
+            error("Unsupported num_player=$num_player")
+        end
+    end
+    observation_dim_per_player = vcat([1], fill(3, num_player - 1))
+    set_up = construct_training_setup(; root_folder, dataset_size, episode_slicing_interval,
+        num_player, lane_id_per_player, observation_dim_per_player)
 
     # Handle legacy decoder format: reconstruct with proper MyNormLayer
     # Old decoders may have MyNormLayer with only (lw, collision_radius) fields
@@ -75,49 +90,26 @@ end
 
 # extract a prior distribution from VAE samples
 function prior_belief_from_vae(vae; number_of_hypotheses, system_state, ll, lw, rng, visualization, plot=true, extra_viz = nothing)
-    # version 1: heuristic belief extraction
-    prior_latent_samples = sample_latent_space(vae; rng, num_samples = 1000)
-    num_samples_left_turn = sum(prior_latent_samples[1, :] .>= lw/2.5)
-    mean_samples_left_turn = mean(prior_latent_samples[:, prior_latent_samples[1, :] .>= lw/2]; dims = 2)
-    num_samples_straight = sum(prior_latent_samples[1, :] .<= 0)
-    mean_samples_straight = mean(prior_latent_samples[:, prior_latent_samples[1, :] .<= 0]; dims = 2)
-    weight1 = num_samples_left_turn / (num_samples_left_turn + num_samples_straight)
-    weight2 = num_samples_straight / (num_samples_left_turn + num_samples_straight)
-    if plot
-        visualize_vae_inference!(visualization.environment_axis, extra_viz; vae_samples = prior_latent_samples, 
-            sample_mean1 = mean_samples_left_turn, sample_mean2 = mean_samples_straight, weight1, weight2)
+    θ = sample_latent_space(vae; rng, num_samples = 1000)
+    num_opponents = size(θ, 1) ÷ 2
+    C = kmeans(θ, number_of_hypotheses)
+    weights = round.(C.counts ./ sum(C.counts), digits=4)
+
+    if plot && !isnothing(visualization)
+        visualize_vae_inference!(visualization.environment_axis, extra_viz; vae_samples = θ,
+            sample_mean1 = C.centers[:,1], sample_mean2 = C.centers[:, min(2, number_of_hypotheses)],
+            weight1 = weights[1], weight2 = weights[min(2, number_of_hypotheses)])
     end
+
+    ego_goal = [lw/4, ll/4]
     belief = [
         (;
-            weight= ii == 1 ? weight1 : weight2,
-            state=system_state,
-            # cost_parameters=ii == 1 ? mortar([[lw/4, ll/4], [(3/2)*(lw/2), -lw/4]]) : mortar([[lw/4, ll/4], [-lw/4, -(3/2)*(lw/2)]]),
-            cost_parameters=ii == 1 ? mortar([[lw/4, ll/4], [mean_samples_left_turn[1], mean_samples_left_turn[2]]]) : mortar([[lw/4, ll/4], [mean_samples_straight[1], mean_samples_straight[2]]]),
-            dynamics_parameters=nothing,
+            weight = weights[ii],
+            state = system_state,
+            cost_parameters = mortar(vcat([ego_goal], [C.centers[(j-1)*2+1:j*2, ii] for j in 1:num_opponents])),
+            dynamics_parameters = nothing,
         ) for ii in 1:number_of_hypotheses
     ]
-
-
-    # # version 2: K-means belief extraction
-    # θ = sample_latent_space(vae; rng, num_samples = 1000)
-    # C = kmeans(θ, 2;)
-    # weight1 = round(C.counts[1] / sum(C.counts), digits=4)
-    # weight2 = round(C.counts[2] / sum(C.counts), digits=4)        
-    # Makie.scatter!(visualization.environment_axis, C.centers[1, 1], C.centers[2, 1])
-    # Makie.scatter!(visualization.environment_axis, C.centers[1, 2], C.centers[2, 2])
-    
-    # println("kmeans 1: ", C.centers[:,1], " belief: ", weight1)
-    # println("kmeans 2: ", C.centers[:, 2], " belief: ", weight2)
-
-    # belief = [
-    #     (;
-    #         weight= ii == 1 ? weight1 : weight2,
-    #         state=system_state,
-    #         # cost_parameters=ii == 1 ? mortar([[lw/4, ll/4], [(3/2)*(lw/2), -lw/4]]) : mortar([[lw/4, ll/4], [-lw/4, -(3/2)*(lw/2)]]),
-    #         cost_parameters=ii == 1 ? mortar([[lw/4, ll/4], C.centers[:, 1]]) : mortar([[lw/4, ll/4], C.centers[:, 2]]),
-    #         dynamics_parameters=nothing,
-    #     ) for ii in 1:number_of_hypotheses
-    # ]   
 end
              
 # extract a posterior distribution from VAE samples
@@ -132,70 +124,52 @@ function posterior_belief_from_vae(vae; set_up, number_of_hypotheses, system_sta
     information_vector = (information_vector .- μ_training) ./ (σ_training .+ 1e-5)
     θ, d, z = sample_from_posterior_latent_space(vae, information_vector; rng, num_samples = 1000)
     
-    # version 1: using heuristic to get belief
-    # num_samples_left_turn = sum(θ[1, :] .>= lw/2)
-    # mean_samples_left_turn = mean(θ[:, θ[1, :] .>= lw/2]; dims = 2)
-    # num_samples_straight = sum(θ[1, :] .<= 0)
-    # mean_samples_straight = mean(θ[:, θ[1, :] .<= 0]; dims = 2)
-    # weight1 = num_samples_left_turn / (num_samples_left_turn + num_samples_straight)
-    # weight2 = num_samples_straight / (num_samples_left_turn + num_samples_straight)
-    # Makie.scatter!(visualization.environment_axis, mean_samples_left_turn[1], mean_samples_left_turn[2])
-    # Makie.scatter!(visualization.environment_axis, mean_samples_straight[1], mean_samples_straight[2])
-    # println("heuristic left: ", mean_samples_left_turn, " belief: ", weight1)
-    # println("heuristic straight: ", mean_samples_straight, " belief: ", weight2) 
-    # belief = [
-    #     (;
-    #         weight= ii == 1 ? weight1 : weight2,
-    #         state=system_state,
-    #         # cost_parameters=ii == 1 ? mortar([[lw/4, ll/4], [(3/2)*(lw/2), -lw/4]]) : mortar([[lw/4, ll/4], [-lw/4, -(3/2)*(lw/2)]]),
-    #         cost_parameters=ii == 1 ? mortar([[lw/4, ll/4], [mean_samples_left_turn[1], mean_samples_left_turn[2]]]) : mortar([[lw/4, ll/4], [mean_samples_straight[1], mean_samples_straight[2]]]),
-    #         dynamics_parameters=nothing,
-    #     ) for ii in 1:number_of_hypotheses
-    # ]
+    num_opponents = size(θ, 1) ÷ 2
+    C = kmeans(θ, number_of_hypotheses)
+    weights = round.(C.counts ./ sum(C.counts), digits=4)
 
-
-    # version 2: using K-means to get belief
-    C = kmeans(θ, 2;)
-    weight1 = round(C.counts[1] / sum(C.counts), digits=4)
-    weight2 = round(C.counts[2] / sum(C.counts), digits=4)
-    if plot      
-        visualize_vae_inference!(visualization.environment_axis, extra_viz; vae_samples = θ, 
-            sample_mean1 = C.centers[:,1], sample_mean2 = C.centers[:,2], weight1, weight2)
-        # Makie.scatter!(visualization.environment_axis, C.centers[1, 1], C.centers[2, 1])
-        # Makie.scatter!(visualization.environment_axis, C.centers[1, 2], C.centers[2, 2])
+    if plot && !isnothing(visualization)
+        visualize_vae_inference!(visualization.environment_axis, extra_viz; vae_samples = θ,
+            sample_mean1 = C.centers[:,1], sample_mean2 = C.centers[:, min(2, number_of_hypotheses)],
+            weight1 = weights[1], weight2 = weights[min(2, number_of_hypotheses)])
     end
-    println("kmeans 1: ", C.centers[:,1], " belief: ", weight1)
-    println("kmeans 2: ", C.centers[:, 2], " belief: ", weight2)
+    for ii in 1:number_of_hypotheses
+        println("kmeans $ii: ", C.centers[:,ii], " belief: ", weights[ii])
+    end
 
+    ego_goal = [lw/4, ll/4]
     belief = [
         (;
-            weight= ii == 1 ? weight1 : weight2,
-            state=system_state,
-            # cost_parameters=ii == 1 ? mortar([[lw/4, ll/4], [(3/2)*(lw/2), -lw/4]]) : mortar([[lw/4, ll/4], [-lw/4, -(3/2)*(lw/2)]]),
-            cost_parameters=ii == 1 ? mortar([[lw/4, ll/4], C.centers[:, 1]]) : mortar([[lw/4, ll/4], C.centers[:, 2]]),
-            dynamics_parameters=nothing,
+            weight = weights[ii],
+            state = system_state,
+            cost_parameters = mortar(vcat([ego_goal], [C.centers[(j-1)*2+1:j*2, ii] for j in 1:num_opponents])),
+            dynamics_parameters = nothing,
         ) for ii in 1:number_of_hypotheses
-    ]    
+    ]
 end
 
-function sample_goal_from_vae_prior(vae; system_state, num_player, number_of_hypotheses = 2, ll, lw, ego_agent_id, 
+function sample_goal_from_vae_prior(vae; system_state, num_player, number_of_hypotheses = 2, ll, lw, ego_agent_id,
         ego_ego = goal[Block(ego_agent_id)], rng, visualization)
     prior_belief = prior_belief_from_vae(vae; number_of_hypotheses, system_state, ll, lw, rng, visualization, plot=false)
-    cost_parameters = [prior_belief[1].cost_parameters, prior_belief[2].cost_parameters]
-    weights = [prior_belief[1].weight, prior_belief[2].weight]
+    cost_parameters = [prior_belief[ii].cost_parameters for ii in 1:number_of_hypotheses]
+    weights = [prior_belief[ii].weight for ii in 1:number_of_hypotheses]
     goal_estimation = cost_parameters[rand(rng, Distributions.Categorical(weights))]
-    Makie.scatter!(visualization.environment_axis, goal_estimation[Block(2)][1], goal_estimation[Block(2)][2])
+    for jj in 2:num_player
+        Makie.scatter!(visualization.environment_axis, goal_estimation[Block(jj)][1], goal_estimation[Block(jj)][2])
+    end
     goal_estimation
 end
 
-function sample_goal_from_vae_posterior(vae; set_up, number_of_hypotheses = 2, system_state, ll, lw, rng, xs_observation, visualization)
-    posterior_belief = posterior_belief_from_vae(vae; set_up, number_of_hypotheses, system_state, 
+function sample_goal_from_vae_posterior(vae; set_up, number_of_hypotheses = 2, system_state, num_player = 2, ll, lw, rng, xs_observation, visualization)
+    posterior_belief = posterior_belief_from_vae(vae; set_up, number_of_hypotheses, system_state,
         ll, lw, rng, xs_observation, visualization, plot = false)
-    cost_parameters = [posterior_belief[1].cost_parameters, posterior_belief[2].cost_parameters]
-    weights = [posterior_belief[1].weight, posterior_belief[2].weight]
+    cost_parameters = [posterior_belief[ii].cost_parameters for ii in 1:number_of_hypotheses]
+    weights = [posterior_belief[ii].weight for ii in 1:number_of_hypotheses]
     max_weight, max_weight_idx = findmax(weights)
     goal_estimation = cost_parameters[max_weight_idx]
-    Makie.scatter!(visualization.environment_axis, goal_estimation[Block(2)][1], goal_estimation[Block(2)][2])
+    for jj in 2:num_player
+        Makie.scatter!(visualization.environment_axis, goal_estimation[Block(jj)][1], goal_estimation[Block(jj)][2])
+    end
     goal_estimation
 end
 

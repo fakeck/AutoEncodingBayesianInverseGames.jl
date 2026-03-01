@@ -2,6 +2,21 @@
 # Copyright (c) 2022 lassepe <lasse.peters@mailbox.org>
 # Repository link: https://github.com/lassepe/ContingencyGames.jl
 
+"""
+    CVaRMCPConfig(; enabled=false, epsilon=0.1, collision_radius=0.08, trunk_only=true)
+
+Configuration for embedding CVaR safety constraints directly in the MCP.
+When enabled, adds auxiliary variables (β, z_k) and LP constraints for CVaR_ε
+over collision losses across hypotheses, eliminating the iterative tightening loop.
+"""
+struct CVaRMCPConfig
+    enabled::Bool              # Whether to compile CVaR constraints into the MCP
+    epsilon::Float64           # CVaR risk level ∈ (0, 1]; smaller = more conservative
+    collision_radius::Float64  # Safety radius for loss function l_k = R² - ||...||²
+    trunk_only::Bool           # Only constrain trunk timesteps (before branching)
+end
+CVaRMCPConfig() = CVaRMCPConfig(false, 0.1, 0.08, true)
+
 struct MCPContingencySolver{T}
     """
     (;
@@ -214,6 +229,81 @@ function (initialization_strategy::CopyInitialStateInitialization)(
     end
 end
 
+struct GoalDirectedInitialization <: AbstractInitializationType end
+
+function get_goal_seeking_strategy(
+    dynamics::TrajectoryGamesExamples.BicycleDynamics,
+    goal_xy,
+    player_index,
+)
+    (u_min, u_max) = control_bounds(dynamics)
+    function (x, t)
+        px, py, v, θ = x[Block(player_index)]
+        dx, dy = goal_xy[1] - px, goal_xy[2] - py
+        dist = sqrt(dx^2 + dy^2 + 1e-6)
+
+        # Desired heading toward goal
+        desired_heading = atan(dy, dx)
+        heading_error = atan(sin(desired_heading - θ), cos(desired_heading - θ))
+
+        # Proportional acceleration: ramp up to target speed based on distance
+        target_speed = clamp(0.5 * dist, 0.0, 0.15)
+        acc = clamp(2.0 * (target_speed - v), u_min[1], u_max[1])
+
+        # Proportional steering toward goal
+        steer = clamp(3.0 * heading_error, u_min[2], u_max[2])
+
+        [acc, steer]
+    end
+end
+
+function get_goal_seeking_strategy(
+    dynamics::TrajectoryGamesBase.LinearDynamics,
+    goal_xy,
+    player_index,
+)
+    (u_min, u_max) = control_bounds(dynamics)
+    function (x, t)
+        px, py = x[Block(player_index)][1:2]
+        clamp.(
+            5.0 * [goal_xy[1] - px, goal_xy[2] - py],
+            u_min,
+            u_max,
+        )
+    end
+end
+
+function (::GoalDirectedInitialization)(
+    contingency_game,
+    solver,
+    belief;
+    kwargs...,
+)
+    horizon = contingency_game.horizon
+    number_of_hypotheses = length(belief)
+
+    map(1:number_of_hypotheses) do hypothesis_index
+        goal_params = belief[hypothesis_index].cost_parameters
+        initial_state = belief[hypothesis_index].state
+        dynamics_parameters = belief[hypothesis_index].dynamics_parameters
+        dynamics_hypothesis = contingency_game.dynamics(dynamics_parameters)
+
+        n_players = num_players(contingency_game)
+        goal_strategy = JointStrategy(
+            map(1:n_players) do player_index
+                goal_xy = goal_params[Block(player_index)][1:2]
+                get_goal_seeking_strategy(
+                    dynamics_hypothesis.subsystems[player_index],
+                    goal_xy,
+                    player_index,
+                )
+            end,
+        )
+
+        rollout(dynamics_hypothesis, goal_strategy, initial_state, horizon)
+    end
+end
+
 function generate_initial_guess(
     solver::MCPContingencySolver,
     contingency_game,
@@ -366,6 +456,7 @@ function MCPContingencySolver(
     context_state_dimension = 0,
     initialization_strategies = [
         RolloutInitialization(:cruise),
+        GoalDirectedInitialization(),
         RolloutInitialization(:stop),
         CopyInitialStateInitialization(),
     ],
@@ -379,6 +470,7 @@ function MCPContingencySolver(
         coupling_constraints = 0.0,
     ),
     initial_state_slack = (; maximum_value = 0.0, penalty = 0.0),
+    cvar_config = CVaRMCPConfig(),
 )
     number_of_hypotheses = length(initial_belief)
     # TODO: could also handle additional context states to make a differentiable contingency game
@@ -615,6 +707,115 @@ function MCPContingencySolver(
     shared_constraint_premultipliers_symbolic =
         Symbolics.@variables(γ_scaling[1:num_players(contingency_game)]) |> only |> scalarize
 
+    # === CVaR-in-MCP: auxiliary variables and constraints ===
+    # Embeds the CVaR LP for collision safety directly into the complementarity problem.
+    # For each opponent o and trunk timestep t:
+    #   loss l_{k,o}(t) = R² - ||ego_k(t) - opp_k(t)||²   (positive = unsafe)
+    #   z[k,o,t] ≥ l[k,o,t] - β[o,t]   (excess loss)
+    #   z[k,o,t] ≥ 0                     (via lower bounds)
+    #   β[o,t] + (1/ε) Σ_k π_k z[k,o,t] ≤ 0   (CVaR bound)
+    if cvar_config.enabled
+        ego_player_id = 1
+        n_game_players = num_players(contingency_game)
+        opponents = setdiff(1:n_game_players, ego_player_id)
+        n_opponents = length(opponents)
+
+        # Determine trunk timesteps to constrain
+        T_cvar = if cvar_config.trunk_only && branching_time_configuration isa StaticBranchingTime
+            branching_time_configuration.value - 1  # trunk = timesteps 2..branching_time (skip initial)
+        else
+            maximum_horizon - 1
+        end
+
+        # Runtime parameters (in θ): epsilon, collision_radius, active flag
+        cvar_epsilon_symbolic = only(Symbolics.@variables(cvar_epsilon))
+        cvar_collision_radius_symbolic = only(Symbolics.@variables(cvar_collision_radius))
+        cvar_active_symbolic = only(Symbolics.@variables(cvar_active))
+
+        # Primal variables: β[o,t] (free) and z[k,o,t] (non-negative)
+        n_beta = n_opponents * T_cvar
+        n_z_excess = number_of_hypotheses * n_opponents * T_cvar
+        beta_cvar_symbolic = if n_beta > 0
+            Symbolics.@variables(β_cvar[1:n_beta]) |> only |> scalarize
+        else
+            Symbolics.Num[]
+        end
+        z_cvar_symbolic = if n_z_excess > 0
+            Symbolics.@variables(z_cvar[1:n_z_excess]) |> only |> scalarize
+        else
+            Symbolics.Num[]
+        end
+
+        # Dual variables for CVaR constraints
+        n_excess_constraints = number_of_hypotheses * n_opponents * T_cvar
+        n_bound_constraints = n_opponents * T_cvar
+        λ_cvar_excess_symbolic = if n_excess_constraints > 0
+            Symbolics.@variables(λ_cvar_excess[1:n_excess_constraints]) |> only |> scalarize
+        else
+            Symbolics.Num[]
+        end
+        λ_cvar_bound_symbolic = if n_bound_constraints > 0
+            Symbolics.@variables(λ_cvar_bound[1:n_bound_constraints]) |> only |> scalarize
+        else
+            Symbolics.Num[]
+        end
+
+        # Indexing helpers: flat index into β, z, constraints
+        # β[o_local, t] -> index (o_local-1)*T_cvar + t
+        # z[k, o_local, t] -> index (k-1)*n_opponents*T_cvar + (o_local-1)*T_cvar + t
+        beta_idx(o_local, t) = (o_local - 1) * T_cvar + t
+        z_idx(k, o_local, t) = (k - 1) * n_opponents * T_cvar + (o_local - 1) * T_cvar + t
+
+        # Build loss values l[k,o,t] and constraints
+        g_cvar_excess_symbolic = Symbolics.Num[]
+        g_cvar_bound_symbolic = Symbolics.Num[]
+
+        for (o_local, o_global) in enumerate(opponents)
+            for t in 1:T_cvar
+                # CVaR bound: -(β[o,t] + (1/ε) Σ_k π_k z[k,o,t]) ≥ 0
+                b_ot = beta_cvar_symbolic[beta_idx(o_local, t)]
+                weighted_z_sum = sum(1:number_of_hypotheses) do k
+                    belief_symbolic[k].weight * z_cvar_symbolic[z_idx(k, o_local, t)]
+                end
+                cvar_bound = -(b_ot + (1 / cvar_epsilon_symbolic) * weighted_z_sum)
+                push!(g_cvar_bound_symbolic, cvar_bound * cvar_active_symbolic * (1 - emergency_mode_symbolic))
+
+                for k in 1:number_of_hypotheses
+                    # Loss: l[k,o,t] = R² - ||ego_pos - opp_pos||²
+                    xs_k = hypotheses_symbolic[k].xs
+                    ego_pos = xs_k[t + 1][Block(ego_player_id)][1:2]
+                    opp_pos = xs_k[t + 1][Block(o_global)][1:2]
+                    diff = ego_pos - opp_pos
+                    dist_sq = sum(diff .^ 2)
+                    loss_kot = cvar_collision_radius_symbolic^2 - dist_sq
+
+                    # Excess-loss: z[k,o,t] - l[k,o,t] + β[o,t] ≥ 0
+                    z_kot = z_cvar_symbolic[z_idx(k, o_local, t)]
+                    excess = z_kot - loss_kot + b_ot
+                    is_active_k = hypotheses_symbolic[k].is_active
+                    push!(g_cvar_excess_symbolic,
+                        excess * is_active_k * cvar_active_symbolic * (1 - emergency_mode_symbolic))
+                end
+            end
+        end
+
+        g_cvar_excess_symbolic = collect(g_cvar_excess_symbolic)
+        g_cvar_bound_symbolic = collect(g_cvar_bound_symbolic)
+
+        @info "CVaR-MCP: $n_beta β vars, $n_z_excess z vars, $(length(g_cvar_excess_symbolic)) excess constraints, $(length(g_cvar_bound_symbolic)) bound constraints"
+    else
+        # CVaR disabled: empty arrays
+        beta_cvar_symbolic = Symbolics.Num[]
+        z_cvar_symbolic = Symbolics.Num[]
+        λ_cvar_excess_symbolic = Symbolics.Num[]
+        λ_cvar_bound_symbolic = Symbolics.Num[]
+        g_cvar_excess_symbolic = Symbolics.Num[]
+        g_cvar_bound_symbolic = Symbolics.Num[]
+        cvar_epsilon_symbolic = nothing
+        cvar_collision_radius_symbolic = nothing
+        cvar_active_symbolic = nothing
+    end
+
     private_variables_per_player_symbolic = flatten_hypotheses_per_player(hypotheses_symbolic)
 
     ∇lagrangian_per_player_symbolic = map(
@@ -632,6 +833,12 @@ function MCPContingencySolver(
             λ_private_symbolic' * g_private_symbolic -
             λ_shared_symbolic' * g_shared_symbolic * shared_constraint_premultiplier_symbolic
         )
+
+        # CVaR constraint terms in ego's Lagrangian (propagates forces to trajectory variables)
+        if player_index == 1 && cvar_config.enabled && !isempty(g_cvar_excess_symbolic)
+            lagrangian -= λ_cvar_excess_symbolic' * g_cvar_excess_symbolic
+            lagrangian -= λ_cvar_bound_symbolic' * g_cvar_bound_symbolic
+        end
 
         # regularization
         lagrangian += 1e-2 * sum(hypotheses_symbolic) do h
@@ -652,16 +859,42 @@ function MCPContingencySolver(
         Symbolics.gradient(lagrangian, private_variables_symbolic)
     end
 
+    # CVaR auxiliary variable stationarity conditions
+    # β and z only appear in g_cvar_excess and g_cvar_bound, so their gradients only involve those terms
+    ∇cvar_beta_symbolic = if cvar_config.enabled && !isempty(beta_cvar_symbolic)
+        cvar_aux_lagrangian = -(λ_cvar_excess_symbolic' * g_cvar_excess_symbolic +
+                                λ_cvar_bound_symbolic' * g_cvar_bound_symbolic)
+        Symbolics.gradient(cvar_aux_lagrangian, beta_cvar_symbolic)
+    else
+        Symbolics.Num[]
+    end
+
+    ∇cvar_z_symbolic = if cvar_config.enabled && !isempty(z_cvar_symbolic)
+        cvar_aux_lagrangian = -(λ_cvar_excess_symbolic' * g_cvar_excess_symbolic +
+                                λ_cvar_bound_symbolic' * g_cvar_bound_symbolic)
+        Symbolics.gradient(cvar_aux_lagrangian, z_cvar_symbolic)
+    else
+        Symbolics.Num[]
+    end
+
     f_symbolic = [
         ∇lagrangian_per_player_symbolic...
+        ∇cvar_beta_symbolic                 # stationarity for β (free vars)
+        ∇cvar_z_symbolic                    # stationarity for z (non-negative vars)
         h_symbolic
         g_private_symbolic
+        g_cvar_excess_symbolic              # CVaR excess-loss constraints (≥ 0)
+        g_cvar_bound_symbolic               # CVaR bound constraints (≥ 0)
         g_shared_symbolic
     ]
     z_symbolic = [
         private_variables_per_player_symbolic...
+        beta_cvar_symbolic                  # β: free (-∞, ∞)
+        z_cvar_symbolic                     # z: non-negative [0, ∞)
         μ_symbolic
         λ_private_symbolic
+        λ_cvar_excess_symbolic              # duals for excess-loss (≥ 0)
+        λ_cvar_bound_symbolic               # duals for CVaR bound (≥ 0)
         λ_shared_symbolic
     ]
 
@@ -676,16 +909,35 @@ function MCPContingencySolver(
         hypothesis_active_indicators_symbolics,
         prune_only_coupling_constraints_symbolic,
         emergency_mode_symbolic,
+        cvar_epsilon_symbolic,
+        cvar_collision_radius_symbolic,
+        cvar_active_symbolic,
     )
 
     number_of_primal_decision_variables =
         sum(length(p) for p in private_variables_per_player_symbolic)
+    n_cvar_beta = length(beta_cvar_symbolic)
+    n_cvar_z = length(z_cvar_symbolic)
+    n_cvar_excess_constraints = length(g_cvar_excess_symbolic)
+    n_cvar_bound_constraints = length(g_cvar_bound_symbolic)
     lower_bounds = [
-        fill(-Inf, number_of_primal_decision_variables + length(h_symbolic))
-        fill(0.0, length(g_private_symbolic) + length(g_shared_symbolic))
+        # Player primals (free) + β (free)
+        fill(-Inf, number_of_primal_decision_variables + n_cvar_beta)
+        # z excess (non-negative)
+        fill(0.0, n_cvar_z)
+        # Equality duals (free)
+        fill(-Inf, length(h_symbolic))
+        # Private inequality duals (≥ 0)
+        fill(0.0, length(g_private_symbolic))
+        # CVaR excess duals (≥ 0) + CVaR bound duals (≥ 0)
+        fill(0.0, n_cvar_excess_constraints + n_cvar_bound_constraints)
+        # Shared inequality duals (≥ 0)
+        fill(0.0, length(g_shared_symbolic))
     ]
     upper_bounds = fill(Inf, length(lower_bounds))
     parameter_dimension = length(θ_symbolic)
+
+    @assert length(f_symbolic) == length(z_symbolic) == length(lower_bounds) "MCP dimension mismatch: f=$(length(f_symbolic)), z=$(length(z_symbolic)), bounds=$(length(lower_bounds))"
 
     # Using the low-level constructor here to avoid duplicate symbolic differentiation (which runs
     # into some problems with `max` et al).
@@ -710,6 +962,7 @@ function MCPContingencySolver(
         option_overrides,
         reperturbation_schedule,
         constraint_tightening_factors,
+        cvar_config,
     ))
 end
 
@@ -779,6 +1032,9 @@ function compose_parameter_vector(
     hypothesis_active_indicators,
     prune_only_coupling_constraints,
     emergency_mode,
+    cvar_epsilon = nothing,
+    cvar_collision_radius = nothing,
+    cvar_active = nothing,
 )
     filter_numbers(x) = eltype(x) <: Number ? x : Float64[]
 
@@ -830,6 +1086,17 @@ function compose_parameter_vector(
     end
 
     push!(parameter_vector, emergency_mode)
+
+    # CVaR-MCP parameters (appended when CVaR is compiled into the solver)
+    if !isnothing(cvar_epsilon)
+        push!(parameter_vector, cvar_epsilon)
+    end
+    if !isnothing(cvar_collision_radius)
+        push!(parameter_vector, cvar_collision_radius)
+    end
+    if !isnothing(cvar_active)
+        push!(parameter_vector, cvar_active)
+    end
 
     parameter_vector
 end
@@ -885,8 +1152,7 @@ function ContingencyGames.solve_contingency_game(
     branching_time = solver.branching_time_configuration isa StaticBranchingTime ?
                      solver.branching_time_configuration.value : 5,
     planning_horizon = get_maximum_horizon(solver.planning_horizon_configuration),
-    shared_constraint_premultipliers = [1.0, 1.0],
-    #shared_constraint_premultipliers = ones(num_players(contingency_game)),
+    shared_constraint_premultipliers = ones(num_players(contingency_game)),
     warn_on_convergence_failure = true,
     context_state = Float64[],
     reperturbation_schedule = solver.reperturbation_schedule,
@@ -900,9 +1166,26 @@ function ContingencyGames.solve_contingency_game(
     allow_emergency_mode = true,
     force_emergency_mode = false,
     infeasibility_check_tolerance = 1e-2,
+    # CVaR-MCP runtime parameters (pass non-nothing to activate)
+    cvar_epsilon = nothing,
+    cvar_collision_radius = nothing,
+    cvar_active = nothing,
 )
     @assert length(shared_constraint_premultipliers) == num_players(contingency_game)
     (; mcp_problem_representation) = solver
+
+    # Auto-default CVaR parameters when solver has CVaR compiled in but caller didn't specify
+    if solver.cvar_config.enabled
+        if isnothing(cvar_epsilon)
+            cvar_epsilon = solver.cvar_config.epsilon
+        end
+        if isnothing(cvar_collision_radius)
+            cvar_collision_radius = solver.cvar_config.collision_radius
+        end
+        if isnothing(cvar_active)
+            cvar_active = 0.0  # disabled by default; CVaR-MCP planner explicitly passes 1.0
+        end
+    end
 
     default_options = (;
         cumulative_iteration_limit = 100_000,
@@ -976,6 +1259,9 @@ function ContingencyGames.solve_contingency_game(
             hypothesis_active_indicators,
             prune_only_coupling_constraints,
             emergency_mode,
+            cvar_epsilon,
+            cvar_collision_radius,
+            cvar_active,
         )
 
         for (index, (initial_guess_type, initial_guess)) in enumerate(initial_guesses)
